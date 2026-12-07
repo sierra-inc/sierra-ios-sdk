@@ -88,6 +88,14 @@ public struct ChatComposerStyle {
     /// divider centered in the gap. Omit to keep default spacing. Negative values clamp to zero.
     public let actionButtonSpacing: CGFloat?
 
+    /// Send button corner radius in points. Zero is valid. Omit to keep current
+    /// rounding. Applies to its animated background too. Full-button SVGs take precedence.
+    public let sendButtonCornerRadius: CGFloat?
+
+    /// Show a disabled send-button background using inputText at 10% opacity and
+    /// inputPlaceholder for the glyph. Defaults to false. Full-button SVGs take precedence.
+    public let showDisabledSendButtonBackground: Bool?
+
     public init(outerInsets: NSDirectionalEdgeInsets? = nil,
                 contentInsets: NSDirectionalEdgeInsets? = nil,
                 minimumHeight: CGFloat? = nil,
@@ -98,7 +106,9 @@ public struct ChatComposerStyle {
                 actionIconSize: CGFloat? = nil,
                 showActionDivider: Bool? = nil,
                 shadow: ChatComposerShadow? = nil,
-                actionButtonSpacing: CGFloat? = nil) {
+                actionButtonSpacing: CGFloat? = nil,
+                sendButtonCornerRadius: CGFloat? = nil,
+                showDisabledSendButtonBackground: Bool? = nil) {
         self.outerInsets = outerInsets
         self.contentInsets = contentInsets
         self.minimumHeight = minimumHeight
@@ -110,6 +120,8 @@ public struct ChatComposerStyle {
         self.showActionDivider = showActionDivider
         self.shadow = shadow
         self.actionButtonSpacing = actionButtonSpacing
+        self.sendButtonCornerRadius = sendButtonCornerRadius
+        self.showDisabledSendButtonBackground = showDisabledSendButtonBackground
     }
 
     // `leading` and `trailing` serialize as the logical `start` and `end` keys the embed expects.
@@ -159,6 +171,10 @@ public struct ChatComposerStyle {
         if let actionButtonSpacing = actionButtonSpacing, actionButtonSpacing.isFinite {
             json["actionButtonSpacing"] = actionButtonSpacing
         }
+        if let sendButtonCornerRadius, sendButtonCornerRadius.isFinite, sendButtonCornerRadius >= 0 {
+            json["sendButtonCornerRadius"] = sendButtonCornerRadius
+        }
+        json["showDisabledSendButtonBackground"] = showDisabledSendButtonBackground
         return json
     }
 

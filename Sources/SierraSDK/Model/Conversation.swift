@@ -63,6 +63,9 @@ public protocol ConversationCallbacks: AgentEventListener {
     /// Called when a conversation ID becomes available for a new or reopened conversation.
     /// To observe an explicit choice to start fresh before its ID exists, use onNewConversation().
     func onConversationStart(conversationID: String)
+    /// Callback invoked when a user message is added to the conversation, including messages
+    /// sent with `sendUserMessage`. Also called once when a resumed conversation's history loads.
+    func onUserMessage()
     /// Callback invoked when the virtual agent finishes replying to the user.
     /// Not invoked for the greeting message.
     func onAgentMessageEnd()
@@ -96,6 +99,7 @@ public protocol ConversationCallbacks: AgentEventListener {
 public extension ConversationCallbacks {
     func onConversationTransfer(transfer: ConversationTransfer) {}
     func onConversationStart(conversationID: String) {}
+    func onUserMessage() {}
     func onAgentMessageEnd() {}
     func onRequestEndConversationEnabledChange(_ enabled: Bool) {}
     func onConversationEnded() {}

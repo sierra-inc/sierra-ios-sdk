@@ -3,6 +3,12 @@
 import UIKit
 import WebKit
 
+/// Built-in send glyph. Full-button SVG overrides take precedence.
+public enum SendButtonIcon: String {
+    case paperPlane
+    case arrowUp
+}
+
 /// Controls whether the message label (speaker name and timestamp) is shown
 /// above or below chat message bubbles.
 public enum MessageLabelPlacement: String {
@@ -174,6 +180,9 @@ public struct AgentChatControllerOptions {
     /// - typography.customFonts: Custom fonts to load for the web content
     public var chatStyle: ChatStyle = DEFAULT_CHAT_STYLE
 
+    /// Built-in send glyph. Omit to retain the paper plane. Full-button SVGs take precedence.
+    public var sendButtonIcon: SendButtonIcon?
+
     /// Inline SVG markup for the chat send button. Replaces the default send arrow (including its
     /// background) when provided. When set, this value takes precedence over Agent Studio.
     public var sendButtonSVG: String?
@@ -299,6 +308,14 @@ public struct AgentChatControllerOptions {
     /// Studio.
     public var hideBubbleTails: Bool?
 
+    /// Bubble geometry overrides. Omitted fields preserve existing appearance. Ignored with hosted chat CSS.
+    public var bubbleStyle: ChatBubbleStyle? = nil
+
+    /// Padding on all four sides of the message list in pixels. Must be finite and nonnegative.
+    /// Zero removes that padding; omission preserves existing padding.
+    /// Ignored with hosted chat CSS.
+    public var transcriptInset: Double? = nil
+
     /// HTTPS URL of an image to show next to virtual agent messages when showAvatars is enabled.
     /// Values are trimmed and must be 2048 characters or fewer. When set, this value takes
     /// precedence over Agent Studio.
@@ -328,10 +345,12 @@ public struct AgentChatControllerOptions {
     /// Otherwise, follows the Agent Studio "Text direction" setting, or defaults to left-to-right.
     public var textDirection: TextDirection?
 
-    /// Menu label for the conversation transcript saving item.
+    /// Menu label for the conversation transcript saving item. When left at its default and
+    /// useConfiguredChatStrings is true, the Agent Studio value is used if one is set.
     public var saveTranscriptLabel: String = "Save Transcript"
 
-    /// Menu label for the conversation ending item.
+    /// Menu label for the conversation ending item. When left at its default and
+    /// useConfiguredChatStrings is true, the Agent Studio value is used if one is set.
     public var endConversationLabel: String = "End Conversation"
 
     /// Label for the new chat button.
@@ -472,6 +491,10 @@ extension AgentChatControllerOptions {
         if let showSpeakerLabels { brand["showBotName"] = showSpeakerLabels }
         if let showAvatars { brand["showAvatars"] = showAvatars }
         if let hideBubbleTails { brand["hideBubbleTails"] = hideBubbleTails }
+        if let transcriptInset, transcriptInset.isFinite, transcriptInset >= 0 {
+            brand["transcriptInset"] = transcriptInset
+        }
+        if let bubbleStyleJSON = bubbleStyle?.toJSON() { brand["bubbleStyle"] = bubbleStyleJSON }
         if let agentAvatarURL { brand["agentAvatarURL"] = agentAvatarURL }
         if let sendButtonSVG { brand["sendButtonSVG"] = sendButtonSVG }
         if let sendButtonDisabledSVG { brand["sendButtonDisabledSVG"] = sendButtonDisabledSVG }
@@ -596,6 +619,9 @@ extension AgentChatControllerOptions {
             queryItems.append(URLQueryItem(name: "removeInputDivider", value: "true"))
         }
 
+        if let sendButtonIcon {
+            queryItems.append(URLQueryItem(name: "sendButtonIcon", value: sendButtonIcon.rawValue))
+        }
         if let composerStyleJSON = composerStyle?.toJSONString() {
             queryItems.append(URLQueryItem(name: "composerStyle", value: composerStyleJSON))
         }
@@ -732,6 +758,9 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
     private var requestEndConversationEnabled = false
     private var conversationEnded = false
     private var transferredToHumanAgent = false
+    /// Agent Studio chat interface strings for the opening locale, keyed like the web embed's
+    /// ChatUiStrings. The embed sends an empty map unless useConfiguredChatStrings is true.
+    private var studioChatInterfaceStrings: [String: String] = [:]
     private var currentConversationID: String?
     /// The conversation the embed most recently reported through `onConversationIDAvailable`.
     /// Identified reloads resume it through the bridge, since the embed does not persist the
@@ -942,6 +971,13 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
 
         self.view = containerView
         applyChatBackgroundColor()
+    }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        // Chat does not apply the response yet, and it asks for no access token: only voice needs one,
+        // and every mint counts against the server's rate limits.
+        ExperienceBootstrapClient.shared.fetch(config: agent.config, userIdentityToken: options.userIdentityToken, capabilities: []) { _ in }
     }
 
     public override func viewWillAppear(_ animated: Bool) {
@@ -1160,7 +1196,12 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
         var menuItems: [UIMenuElement] = []
 
         if options.canEndConversation && !options.useCustomActionBar {
-            let endConversationAction = UIAction(title: options.endConversationLabel, image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
+            let endConversationLabel = nativeLabel(
+                options.endConversationLabel,
+                sdkDefault: AgentChatControllerOptions.defaults.endConversationLabel,
+                studioKey: "endConversationMenuLabel"
+            )
+            let endConversationAction = UIAction(title: endConversationLabel, image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
                 Task {
                     await self?.endConversation()
                 }
@@ -1170,7 +1211,12 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
         }
 
         if options.canSaveTranscript && !options.useCustomActionBar {
-            menuItems.append(UIAction(title: options.saveTranscriptLabel, image: UIImage(systemName: "square.and.arrow.down.on.square")) { [weak self] _ in
+            let saveTranscriptLabel = nativeLabel(
+                options.saveTranscriptLabel,
+                sdkDefault: AgentChatControllerOptions.defaults.saveTranscriptLabel,
+                studioKey: "printTranscriptMenuLabel"
+            )
+            menuItems.append(UIAction(title: saveTranscriptLabel, image: UIImage(systemName: "square.and.arrow.down.on.square")) { [weak self] _ in
                 Task {
                     await self?.saveTranscript()
                 }
@@ -1184,11 +1230,23 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
         navigationItem.rightBarButtonItems = rightItems.isEmpty ? nil : rightItems
     }
 
+    /// Returns the Agent Studio value for a native label, unless the app set its own label.
+    private func nativeLabel(_ label: String, sdkDefault: String, studioKey: String) -> String {
+        guard label == sdkDefault, let studioLabel = studioChatInterfaceStrings[studioKey], !studioLabel.isEmpty else {
+            return label
+        }
+        return studioLabel
+    }
+
     private func makeReconnectVoiceButton() -> UIBarButtonItem? {
         guard isShowingReconnectVoiceConversation else { return nil }
         return UIBarButtonItem(
             primaryAction: UIAction(
-                title: options.reconnectVoiceLabel,
+                title: nativeLabel(
+                    options.reconnectVoiceLabel,
+                    sdkDefault: AgentChatControllerOptions.defaults.reconnectVoiceLabel,
+                    studioKey: "reconnectVoiceButtonLabel"
+                ),
                 image: UIImage(systemName: "waveform")
             ) { [weak self] _ in
                 // The user may have left the conversation since the menu was last rebuilt.
@@ -1351,6 +1409,13 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
                             optionsConversationCallbacks?.onConversationTransfer(transfer: transfer)
                         }
                     }
+                case "onStudioChatInterfaceStrings":
+                    if let strings = body["strings"] as? [String: String] {
+                        studioChatInterfaceStrings = strings
+                        updateActionMenu()
+                    }
+                case "onUserMessage":
+                    optionsConversationCallbacks?.onUserMessage()
                 case "onAgentMessageEnd":
                     optionsConversationCallbacks?.onAgentMessageEnd()
                 case "onRequestEndConversationEnabledChange":

@@ -137,9 +137,19 @@ public struct ChatTextStyle {
     }
 }
 
+/// Font smoothing for styled chat screens, where supported.
+public enum ChatFontSmoothing: String {
+    case auto
+    case antialiased
+}
+
 /// Typography settings for chat UI. Values set here take precedence over Agent Studio, which
 /// provides the rest.
 public struct ChatStyleTypography {
+    /// Font smoothing for styled chat screens, where supported. Nil preserves current rendering.
+    /// Auto restores browser-default smoothing. Does not affect unstyled chat or ChatKit.
+    public let fontSmoothing: ChatFontSmoothing?
+
     /// The font family, a comma-separated list of font names.
     /// Note: Data for custom fonts must be provided in the `customFonts` property.
     public let fontFamily: String?
@@ -187,7 +197,9 @@ public struct ChatStyleTypography {
                 titleBar: ChatTextStyle? = nil,
                 disclosure: ChatTextStyle? = nil,
                 messageInput: ChatTextStyle? = nil,
-                customFonts: [CustomFont]? = nil) {
+                customFonts: [CustomFont]? = nil,
+                fontSmoothing: ChatFontSmoothing? = nil) {
+        self.fontSmoothing = fontSmoothing
         self.fontFamily = fontFamily
         self.fontSize = fontSize
         self.fontWeight = fontWeight
@@ -304,6 +316,15 @@ public struct ChatStyleColors {
     /// The color of the text in chat bubbles for messages from the user.
     public let userBubbleText: UIColor
 
+    /// Opaque enabled fill of the built-in send button. Defaults to `userBubble`, including opacity.
+    /// Ignored by custom send-button SVGs and ChatKit stylesheets.
+    public let sendButtonBackground: UIColor?
+
+    /// Opaque enabled glyph color. Defaults to `userBubbleText`, or the higher-contrast black or
+    /// white when `sendButtonBackground` is set. `sendButtonIcon` on controller options selects
+    /// the shape. Ignored by custom send-button SVGs and ChatKit stylesheets.
+    public let sendButtonIcon: UIColor?
+
     /// The color of the new-chat button. When the button appears as a flat button in the chat
     /// footer, this controls the text color. When the button appears as a filled button in the
     /// conversation list, this controls the background color; in that case `newChatButtonText`
@@ -399,7 +420,9 @@ public struct ChatStyleColors {
                 assistantBubbleBorder: UIColor? = nil,
                 userBubbleBorder: UIColor? = nil,
                 humanAgentBubbleBorder: UIColor? = nil,
-                inputFocusBorder: UIColor? = nil) {
+                inputFocusBorder: UIColor? = nil,
+                sendButtonBackground: UIColor? = nil,
+                sendButtonIcon: UIColor? = nil) {
         self.backgroundColor = backgroundColor
         self.text = text
         self.border = border
@@ -411,6 +434,8 @@ public struct ChatStyleColors {
         self.assistantBubbleText = assistantBubbleText
         self.userBubble = userBubble
         self.userBubbleText = userBubbleText
+        self.sendButtonBackground = sendButtonBackground
+        self.sendButtonIcon = sendButtonIcon
         self.newChatButton = newChatButton
         self.newChatButtonText = newChatButtonText
         self.inputPlaceholder = inputPlaceholder
@@ -623,6 +648,12 @@ extension ChatStyleColors {
         if let inputText = inputText {
             json["inputText"] = inputText.toHex()
         }
+        if let sendButtonBackground {
+            json["sendButtonBackground"] = sendButtonBackground.toHex()
+        }
+        if let sendButtonIcon {
+            json["sendButtonIcon"] = sendButtonIcon.toHex()
+        }
         if let newChatButton = newChatButton {
             json["newChatButton"] = newChatButton.toHex()
         }
@@ -672,6 +703,9 @@ extension ChatStyleColors {
 extension ChatStyleTypography {
     package func toJSON() -> [String: Any?] {
         var json: [String: Any?] = [:]
+        if let fontSmoothing = fontSmoothing {
+            json["fontSmoothing"] = fontSmoothing.rawValue
+        }
         if let fontFamily = fontFamily {
             json["fontFamily"] = fontFamily
         }

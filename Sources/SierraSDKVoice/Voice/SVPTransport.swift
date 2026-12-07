@@ -82,7 +82,8 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         super.init()
     }
 
-    func connect() {
+    /// `experienceAccessToken` is the bootstrap token, used only when `config.oauthAccessToken` is absent.
+    func connect(experienceAccessToken: String? = nil) {
         var svpPath = "\(config.apiHost.voiceBaseURL)/chat/voice/svp/\(config.token)"
         if let target = config.target, !target.isEmpty {
             svpPath += "/release/\(target)"
@@ -103,7 +104,7 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: delegateQueue)
         self.urlSession = session
 
-        let request = makeWebSocketRequest(url: url)
+        let request = makeWebSocketRequest(url: url, experienceAccessToken: experienceAccessToken)
 
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task
@@ -115,11 +116,12 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         receiveMessages()
     }
 
-    func makeWebSocketRequest(url: URL) -> URLRequest {
+    func makeWebSocketRequest(url: URL, experienceAccessToken: String? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue(getUserAgent(isWebView: false), forHTTPHeaderField: "User-Agent")
-        if let oauthAccessToken = config.oauthAccessToken, !oauthAccessToken.isEmpty {
-            request.setValue("Bearer \(oauthAccessToken)", forHTTPHeaderField: "Authorization")
+        let bearerToken = config.oauthAccessToken.flatMap { $0.isEmpty ? nil : $0 } ?? experienceAccessToken
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             request.setValue("2", forHTTPHeaderField: "X-Sierra-Token-Version")
         } else if let apiToken = config.svpHeadlessAPIToken, !apiToken.isEmpty {
             debugLog("SierraSDK: headlessAPIToken is deprecated. If you use a Headless API token, fetch it from your backend at runtime instead of shipping it in the app binary. Prefer oauthAccessToken.")

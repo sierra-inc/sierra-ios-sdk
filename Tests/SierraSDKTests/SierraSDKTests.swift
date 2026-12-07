@@ -85,7 +85,7 @@ final class SierraSDKTests: XCTestCase {
         )
         let transport = SVPTransport(config: config)
 
-        let request = transport.makeWebSocketRequest(url: try XCTUnwrap(URL(string: "wss://example.com")))
+        let request = transport.makeWebSocketRequest(url: try XCTUnwrap(URL(string: "wss://example.com")), experienceAccessToken: "bootstrap-token")
 
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer oauth-token")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Sierra-Token-Version"), "2")
