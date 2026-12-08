@@ -112,6 +112,28 @@ public extension ConversationCallbacks {
     func onOpenURL(url: URL) -> Bool { false }
 }
 
+/// Experimental: this API may change in future releases. Adopt this instead of
+/// `ConversationCallbacks` on the object you set as `conversationCallbacks` to drive your own
+/// composer when `AgentChatControllerOptions.hideComposer` is set. Kept separate so
+/// `ConversationCallbacks` adopters that do not opt in to `@_spi(ExperimentalNativeComposer)` are
+/// unaffected. Use `onConversationEnded()` and `onNewConversation()` for the ended and new states.
+@_spi(ExperimentalNativeComposer) public protocol NativeComposerCallbacks: ConversationCallbacks {
+    /// Experimental: this API may change in future releases. Callback invoked when the ability to
+    /// send a message changes, and once after each chat loads. Enable your send button only while
+    /// `enabled` is true.
+    func onCanSendMessageChange(_ enabled: Bool)
+    /// Experimental: this API may change in future releases. Callback invoked when the images the
+    /// chat accepts change, and once after each chat loads. `policy` is nil when the agent takes no
+    /// images. The agent sends its upload settings with each reply, so this is nil in a new
+    /// conversation until the agent's first reply, and can change after any reply.
+    func onImageUploadChange(_ policy: ImageUploadPolicy?)
+}
+
+@_spi(ExperimentalNativeComposer) public extension NativeComposerCallbacks {
+    func onCanSendMessageChange(_ enabled: Bool) {}
+    func onImageUploadChange(_ policy: ImageUploadPolicy?) {}
+}
+
 public struct ConversationTransfer {
     /// True if a synchronous transfer was requested, and the user expects the
     /// conversation to continue immediately.

@@ -2,7 +2,7 @@
 
 import WebKit
 import XCTest
-@testable import SierraSDK
+@_spi(ExperimentalNativeComposer) @testable import SierraSDK
 
 final class WebViewAsyncJavaScriptTests: XCTestCase {
     @MainActor
@@ -106,6 +106,250 @@ final class WebViewAsyncJavaScriptTests: XCTestCase {
         } catch {
             XCTFail("Expected AgentChatError.invalidAttachments, got \(error)")
         }
+    }
+
+    @MainActor
+    func testSendUserMessageWaitsForComposerStateReadyThenDecodesSendResult() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = [];
+            window.sierraMobile = {
+              capabilities: { composerState: true, images: true },
+              sendUserMessage: async (message, attachments, images) => {
+                window.sent.push({ message, attachments, images: images ?? null });
+                return window.sent.length === 1
+                  ? { ok: true }
+                  : { ok: false, error: { code: "busy", message: "Agent is responding" } };
+              }
+            };
+            """,
+            options: options
+        )
+
+        let sendTask = Task { try await controller.sendUserMessage("hello", attachments: [.custom(data: ["id": "a"])], images: []) }
+        // The send is parked until the chat reports that it can accept a message.
+        try await postComposerStateChange(canSendMessage: false, callbacks: callbacks, in: webView)
+        let sentWhileNotReady = try await evaluateJavaScript("window.sent.length", in: webView) as? Int
+        XCTAssertEqual(sentWhileNotReady, 0)
+
+        try await postComposerStateChange(canSendMessage: true, callbacks: callbacks, in: webView)
+        XCTAssertEqual(callbacks.canSendMessageChanges, [false, true])
+        XCTAssertEqual(callbacks.imageUploadChanges, [ImageUploadPolicy(acceptedMIMETypes: ["image/*"], maxTotalBytes: 10_485_760)])
+        try await sendTask.value
+        let sent = try await evaluateJavaScript(
+            "[window.sent[0].message, window.sent[0].attachments[0].type, window.sent[0].attachments[0].data.id, window.sent[0].images === null]",
+            in: webView
+        ) as? [Any]
+        XCTAssertEqual(sent?[0] as? String, "hello")
+        XCTAssertEqual(sent?[1] as? String, "custom")
+        XCTAssertEqual(sent?[2] as? String, "a")
+        XCTAssertEqual(sent?[3] as? Bool, true)
+
+        // After the first ready report the chat decides, and its failure is typed.
+        do {
+            try await controller.sendUserMessage("again", images: [])
+            XCTFail("Expected the chat's busy result to propagate")
+        } catch let error as ChatSendError {
+            XCTAssertEqual(error, ChatSendError(code: .busy, message: "Agent is responding"))
+        }
+    }
+
+    @MainActor
+    func testSendUserMessageFailsWhenConversationEndsBeforeReady() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sierraMobile = { capabilities: { composerState: true }, sendUserMessage: async () => ({ ok: true }) };
+            """,
+            options: options
+        )
+
+        // The chat ends while the send waits for it; the send must fail at once, not after the
+        // 15 second ready timeout.
+        try await postComposerStateChange(canSendMessage: false, callbacks: callbacks, in: webView)
+        let failed = expectation(description: "send fails before the ready timeout")
+        let sendTask = Task {
+            defer { failed.fulfill() }
+            try await controller.sendUserMessage("hello", images: [])
+        }
+        try await postBridgeMessage(#"{ type: "onEndChat" }"#, callbacks: callbacks, in: webView)
+        await fulfillment(of: [failed], timeout: 5)
+
+        do {
+            try await sendTask.value
+            XCTFail("Expected notReady")
+        } catch let error as ChatSendError {
+            XCTAssertEqual(error.code, .notReady)
+        }
+    }
+
+    @MainActor
+    func testEndedChatDoesNotBlockTheNextChatOpenedFromTheList() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = 0;
+            window.sierraMobile = { capabilities: { composerState: true }, sendUserMessage: async () => { window.sent++; return { ok: true }; } };
+            """,
+            options: options
+        )
+        try await postComposerStateChange(canSendMessage: false, callbacks: callbacks, in: webView)
+        try await postBridgeMessage(#"{ type: "onEndChat" }"#, callbacks: callbacks, in: webView)
+        try await postBridgeMessage(#"{ type: "onShowConversationList" }"#, callbacks: callbacks, in: webView)
+        try await postComposerStateChange(canSendMessage: false, imageUpload: "null", callbacks: callbacks, in: webView)
+        try await postBridgeMessage(#"{ type: "onHideConversationList" }"#, callbacks: callbacks, in: webView)
+
+        let sendTask = Task { try await controller.sendUserMessage("hello", images: []) }
+        // The opened chat's first state equals the unbound state, and still fires both callbacks.
+        try await postComposerStateChange(canSendMessage: false, imageUpload: "null", callbacks: callbacks, in: webView)
+        XCTAssertEqual(callbacks.canSendMessageChanges, [false, false])
+        XCTAssertEqual(callbacks.imageUploadChanges.count, 3)
+        try await postComposerStateChange(canSendMessage: true, callbacks: callbacks, in: webView)
+        try await sendTask.value
+        let sent = try await evaluateJavaScript("window.sent", in: webView) as? Int
+        XCTAssertEqual(sent, 1)
+    }
+
+    @MainActor
+    func testSendWaitingWhileTheListShowsFailsAndDoesNotReachTheNextChat() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = 0;
+            window.sierraMobile = { capabilities: { composerState: true }, sendUserMessage: async () => { window.sent++; return { ok: true }; } };
+            """,
+            options: options
+        )
+
+        let sendTask = Task { try await controller.sendUserMessage("hello", images: []) }
+        try await postBridgeMessage(#"{ type: "onShowConversationList" }"#, callbacks: callbacks, in: webView)
+        // The next chat becomes ready before the send result is read, so a send that survived the
+        // list would be delivered to it.
+        try await postBridgeMessage(#"{ type: "onHideConversationList" }"#, callbacks: callbacks, in: webView)
+        try await postComposerStateChange(canSendMessage: true, callbacks: callbacks, in: webView)
+        do {
+            try await sendTask.value
+            XCTFail("Expected notReady")
+        } catch let error as ChatSendError {
+            XCTAssertEqual(error.code, .notReady)
+        }
+        let sent = try await evaluateJavaScript("window.sent", in: webView) as? Int
+        XCTAssertEqual(sent, 0)
+    }
+
+    @MainActor
+    func testEndedChatOnLegacyWebStillSendsText() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = 0;
+            window.sierraMobile = { sendUserMessage: () => { window.sent++; } };
+            """,
+            options: options
+        )
+        // Older pages post onEndChat but never onNewConversation, so the ended state must not stick.
+        try await postBridgeMessage(#"{ type: "onEndChat" }"#, callbacks: callbacks, in: webView)
+
+        try await controller.sendUserMessage("text only", images: [])
+        let sent = try await evaluateJavaScript("window.sent", in: webView) as? Int
+        XCTAssertEqual(sent, 1)
+    }
+
+    @MainActor
+    func testImagesGoToTheChatBeforeAnUploadPolicyAndAreSentBase64() async throws {
+        let callbacks = RecordingConversationCallbacks()
+        var options = AgentChatControllerOptions(name: "Test")
+        options.conversationCallbacks = callbacks
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = [];
+            window.sierraMobile = {
+              capabilities: { composerState: true, images: true },
+              sendUserMessage: async (message, attachments, images) => {
+                window.sent.push({ message, attachments, images });
+                return { ok: true };
+              }
+            };
+            """,
+            options: options
+        )
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).pngData { _ in }
+        let image = try UserImage(data: png, fileName: "dot.png")
+
+        try await postComposerStateChange(canSendMessage: true, imageUpload: "null", callbacks: callbacks, in: webView)
+        try await controller.sendUserMessage("look", images: [image])
+        let sent = try await evaluateJavaScript(
+            """
+            [window.sent.length, window.sent[0].message, window.sent[0].attachments.length, window.sent[0].images.length,
+             window.sent[0].images[0].name, window.sent[0].images[0].mimeType, window.sent[0].images[0].base64]
+            """,
+            in: webView
+        ) as? [Any]
+        XCTAssertEqual(sent?[0] as? Int, 1)
+        XCTAssertEqual(sent?[1] as? String, "look")
+        XCTAssertEqual(sent?[2] as? Int, 0)
+        XCTAssertEqual(sent?[3] as? Int, 1)
+        XCTAssertEqual(sent?[4] as? String, "dot.png")
+        XCTAssertEqual(sent?[5] as? String, "image/png")
+        XCTAssertEqual(sent?[6] as? String, png.base64EncodedString())
+    }
+
+    @MainActor
+    func testImagesFailOnLegacyWebWhileTextStillSends() async throws {
+        let (controller, webView) = try await makeController(
+            script: """
+            window.sent = 0;
+            window.sierraMobile = { sendUserMessage: () => { window.sent++; } };
+            """
+        )
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).pngData { _ in }
+
+        try await controller.sendUserMessage("text only", images: [])
+        do {
+            try await controller.sendUserMessage("photo", images: [try UserImage(data: png, fileName: "dot.png")])
+            XCTFail("Expected unsupportedWebVersion")
+        } catch let error as ChatSendError {
+            XCTAssertEqual(error.code, .unsupportedWebVersion)
+        }
+
+        let sent = try await evaluateJavaScript("window.sent", in: webView) as? Int
+        XCTAssertEqual(sent, 1)
+    }
+
+    @MainActor
+    private func postBridgeMessage(_ message: String, callbacks: RecordingConversationCallbacks, in webView: WKWebView) async throws {
+        _ = try await evaluateJavaScript("window.webkit.messageHandlers.chatHandler.postMessage(\(message)); true", in: webView)
+        try await awaitBridgeDelivery(callbacks: callbacks, in: webView)
+    }
+
+    @MainActor
+    private func postComposerStateChange(
+        canSendMessage: Bool,
+        imageUpload: String = #"{ "acceptedMIMETypes": ["image/*"], "maxTotalBytes": 10485760 }"#,
+        callbacks: RecordingConversationCallbacks,
+        in webView: WKWebView
+    ) async throws {
+        _ = try await evaluateJavaScript(
+            """
+            window.webkit.messageHandlers.chatHandler.postMessage({
+              type: "onComposerStateChange",
+              state: { canSendMessage: \(canSendMessage), imageUpload: \(imageUpload) }
+            }); true
+            """,
+            in: webView
+        )
+        try await awaitBridgeDelivery(callbacks: callbacks, in: webView)
     }
 
     @MainActor
@@ -489,11 +733,22 @@ final class WebViewAsyncJavaScriptTests: XCTestCase {
     }
 }
 
-private final class RecordingConversationCallbacks: ConversationCallbacks {
+private final class RecordingConversationCallbacks: NativeComposerCallbacks {
     var onShow: (() -> Void)?
     var onHide: (() -> Void)?
     var onStart: ((String) -> Void)?
     var onMessageEnd: (() -> Void)?
+    var canSendMessageChanges: [Bool] = []
+    var imageUploadChanges: [ImageUploadPolicy?] = []
+
+    func onCanSendMessageChange(_ enabled: Bool) {
+        XCTAssertTrue(Thread.isMainThread)
+        canSendMessageChanges.append(enabled)
+    }
+
+    func onImageUploadChange(_ policy: ImageUploadPolicy?) {
+        imageUploadChanges.append(policy)
+    }
 
     func onShowConversationList() {
         onShow?()

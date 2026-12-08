@@ -29,6 +29,7 @@ let package = Package(
               .process("Resources")
             ],
             linkerSettings: [
+                .linkedFramework("ImageIO"),
                 .linkedFramework("UIKit"),
                 .linkedFramework("WebKit")
             ]

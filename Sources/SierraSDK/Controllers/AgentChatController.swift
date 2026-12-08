@@ -262,6 +262,13 @@ public struct AgentChatControllerOptions {
     /// Defaults to false. Users can still tap the input to focus it and type.
     public var disableAutoFocus: Bool = false;
 
+    /// Experimental: this API may change in future releases. Hide the chat's text input and its
+    /// upload controls so the app can show its own composer
+    /// below the chat. The ended-conversation message and the new-chat button stay. Send messages
+    /// with `AgentChatController.sendUserMessage(_:attachments:images:)` and drive the composer
+    /// from `NativeComposerCallbacks`. Defaults to false.
+    @_spi(ExperimentalNativeComposer) public var hideComposer: Bool = false
+
     /// Optional layout overrides for the message composer (insets, height, corner radius,
     /// border, and action button size). When nil, the composer keeps its default layout.
     public var composerStyle: ChatComposerStyle? = nil;
@@ -622,6 +629,10 @@ extension AgentChatControllerOptions {
         if let sendButtonIcon {
             queryItems.append(URLQueryItem(name: "sendButtonIcon", value: sendButtonIcon.rawValue))
         }
+        if hideComposer {
+            queryItems.append(URLQueryItem(name: "hideComposer", value: "true"))
+        }
+
         if let composerStyleJSON = composerStyle?.toJSONString() {
             queryItems.append(URLQueryItem(name: "composerStyle", value: composerStyleJSON))
         }
@@ -776,6 +787,26 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
     private var didRevealContent = false
     private var revealFallbackWorkItem: DispatchWorkItem?
 
+    /// The chat's composer state from `onComposerStateChange`. Nil until the loaded chat or the new
+    /// conversation reports it. Chat web content that predates `onComposerStateChange` never sets it.
+    /// Main thread only.
+    private var composerState: ComposerState?
+    /// Set when the conversation shown ends, and cleared when a new composer state is awaited, so a
+    /// waiting first send fails at once. Main thread only.
+    private var composerStateConversationEnded = false
+    /// Set once the loaded chat first reports `canSendMessage`, or proves to be legacy content
+    /// that never reports it. `sendUserMessage` waits for the chat only until then; later sends go
+    /// straight to the chat, which answers `notReady` itself.
+    private var sendReadyObserved = false
+    /// Sends waiting for the chat to load or become ready, in call order. Resumed, and
+    /// re-checked, on every relevant bridge event or when their task is cancelled. Main thread only.
+    private var sendStateWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    /// Bumped on every send-state change so a waiter that was mid-await when the change arrived
+    /// re-checks instead of parking. Main thread only.
+    private var sendStateVersion = 0
+    /// How long `sendUserMessage` waits for a loading chat before failing with `notReady`.
+    private static let sendReadyTimeout: TimeInterval = 15
+
     /// Creates a chat controller backed by a WKWebView.
     ///
     /// - Parameters:
@@ -813,7 +844,9 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
         }
 
         optionsConversationCallbacks = options.conversationCallbacks
+        // The embed does not show the list on load when it opens a given conversation.
         showingConversationList = options.enableConversationList && options.showConversationListByDefault && options.userIdentityToken != nil
+            && conversationState?.isEmpty != false && conversationID?.isEmpty != false
 
         super.init(nibName: nil, bundle: nil)
         setupWebView()
@@ -1095,7 +1128,7 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
     /// avoid registering bridge functions that would no-op or hang on older hosts.
     private func addCapabilitiesUserScript(to contentController: WKUserContentController) {
         let capabilitiesScript = WKUserScript(
-            source: "window.__sierraMobileCapabilities = { onUserIdentityTokenExpiry: true };",
+            source: "window.__sierraMobileCapabilities = { onUserIdentityTokenExpiry: true, composerState: true };",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -1141,6 +1174,7 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
     }
 
     private func loadChatURL() {
+        awaitNewComposerState()
         refreshBootstrapUserScripts()
         guard var urlComponents = URLComponents(string: self.agent.config.url) else {
             debugLog("Invalid URL: \(self.agent.config.url)")
@@ -1355,6 +1389,7 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
                     let isNewConversation = body["isNewConversation"] as? Bool ?? true
                     DispatchQueue.main.async {
                         self.webViewLoaded = true
+                        self.notifySendStateWaiters()
                         // If we became visible before the web content finished loading,
                         // ensure that appstatuschange is dispatched now.
                         self.dispatchAppStatusChange(true)
@@ -1436,15 +1471,39 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
                     optionsConversationCallbacks?.onConversationEnded()
                     options.onConversationEnded?()
                     conversationEnded = true
+                    composerStateConversationEnded = true
                     updateActionMenu()
+                    notifySendStateWaiters()
                 case "onNewConversation":
+                    awaitNewComposerState()
                     optionsConversationCallbacks?.onNewConversation()
+                case "onComposerStateChange":
+                    if let state = ComposerState(bridgeMessageBody: body) {
+                        let previous = composerState
+                        composerState = state
+                        if state.canSendMessage {
+                            sendReadyObserved = true
+                        }
+                        let callbacks = optionsConversationCallbacks as? NativeComposerCallbacks
+                        if previous?.canSendMessage != state.canSendMessage {
+                            callbacks?.onCanSendMessageChange(state.canSendMessage)
+                        }
+                        if previous == nil || previous?.imageUpload != state.imageUpload {
+                            callbacks?.onImageUploadChange(state.imageUpload)
+                        }
+                        notifySendStateWaiters()
+                    } else {
+                        debugLog("Ignored onComposerStateChange without a state")
+                    }
                 case "onShowConversationList":
                     leaveInitialConversation()
                     showingConversationList = true
+                    notifySendStateWaiters()
                     updateNavigationItems()
                     optionsConversationCallbacks?.onShowConversationList()
                 case "onHideConversationList":
+                    // The page reports this before the chat it opens posts its composer state.
+                    awaitNewComposerState()
                     showingConversationList = false
                     updateNavigationItems()
                     optionsConversationCallbacks?.onHideConversationList()
@@ -1814,6 +1873,185 @@ extension AgentChatController: UIDocumentInteractionControllerDelegate {
         } catch {
             throw AgentChatError.sendUserMessageFailed("Failed to send user message: \(error.localizedDescription)")
         }
+    }
+
+    /// Experimental: this API may change in future releases. Send a user message with optional
+    /// attachments and images, and report why the chat did not accept it.
+    ///
+    /// The first send after the chat loads or a new conversation starts waits until the chat
+    /// reports that it can accept a message, for at most 15 seconds, so the app can send as soon
+    /// as it shows the chat. Later sends go to the chat at once. A send during an agent turn waits
+    /// and returns when the message is sent after the turn. Only one send can wait: another send
+    /// during the same turn fails with `busy`. A send after the conversation ends fails with
+    /// `notReady`. Returns when the chat sends the message, not when the agent replies. Cancelling
+    /// the calling task before the message reaches the chat throws `CancellationError` and sends
+    /// nothing.
+    ///
+    /// Images are downscaled and encoded off the main thread (see `UserImage`), then the chat
+    /// checks them against the agent's upload settings and uploads them before the message is
+    /// sent. During an agent turn, the chat waits for the turn to end before it checks the images,
+    /// because the turn can change the settings. Chat web content that predates image sends fails
+    /// with `unsupportedWebVersion` and sends nothing.
+    ///
+    /// - Parameters:
+    ///   - message: Text to send on behalf of the user. May be empty when attachments or images
+    ///     are present.
+    ///   - attachments: Optional custom attachments to include with the message.
+    ///   - images: Images to upload and send with the message. Pass `[]` for a text-only send.
+    /// - Throws: `ChatSendError` describing why the message was not sent, or `CancellationError`.
+    @_spi(ExperimentalNativeComposer) public func sendUserMessage(
+        _ message: String,
+        attachments: [UserAttachment] = [],
+        images: [UserImage]
+    ) async throws {
+        try await waitUntilReadyToSend()
+
+        var bridgeImages: [[String: String]] = []
+        if !images.isEmpty {
+            guard let composerState else {
+                throw ChatSendError(
+                    code: .unsupportedWebVersion,
+                    message: "The chat web content does not support image uploads from the app."
+                )
+            }
+            let maxTotalBytes = composerState.imageUpload?.maxTotalBytes
+            bridgeImages = try await Task.detached(priority: .userInitiated) {
+                try UserImage.encodeForBridge(images, maxTotalBytes: maxTotalBytes)
+            }.value.map(\.bridgeValue)
+        }
+        try Task.checkCancellation()
+
+        let result: Any?
+        do {
+            result = try await webView.callAsyncJavaScript(
+                """
+                const mobile = window.sierraMobile;
+                const fn = mobile?.sendUserMessage;
+                if (typeof fn !== 'function') {
+                  throw new Error('sendUserMessage is not available');
+                }
+                if (images.length > 0 && !mobile.capabilities?.images) {
+                  return { ok: false, error: { code: 'unsupportedWebVersion',
+                    message: 'The chat web content does not support image uploads from the app.' } };
+                }
+                return await fn(message, attachments, images.length > 0 ? images : undefined);
+                """,
+                arguments: [
+                    "message": message,
+                    "attachments": serializedAttachments(attachments),
+                    "images": bridgeImages
+                ],
+                in: nil,
+                contentWorld: .page
+            )
+        } catch {
+            throw ChatSendError(code: .notReady, message: "Failed to send user message: \(error.localizedDescription)")
+        }
+        try ChatSendError.checkSendResult(result, requiresResult: !images.isEmpty)
+    }
+
+    /// What the loaded page says about the bridge: `legacy` web content has `sendUserMessage` but
+    /// never reports `onComposerStateChange`; `composerState` content reports it once the chat is bound.
+    private enum BridgeGeneration: String {
+        case unavailable, legacy, composerState
+    }
+
+    private func probeBridgeGeneration() async -> BridgeGeneration {
+        let value = try? await webView.callAsyncJavaScript(
+            """
+            const mobile = window.sierraMobile;
+            if (typeof mobile?.sendUserMessage !== 'function') { return 'unavailable'; }
+            return mobile.capabilities?.composerState ? 'composerState' : 'legacy';
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        return (value as? String).flatMap(BridgeGeneration.init(rawValue:)) ?? .unavailable
+    }
+
+    /// Returns once the loaded chat can accept a message, or at once after it first could. Throws
+    /// `notReady` when the conversation ends first, the conversation list shows, or the chat does
+    /// not become ready within `sendReadyTimeout`. Legacy web content, which never reports its
+    /// state, returns as soon as its bridge exists.
+    private func waitUntilReadyToSend() async throws {
+        if sendReadyObserved {
+            return
+        }
+        let deadline = Date().addingTimeInterval(Self.sendReadyTimeout)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.sendReadyTimeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.notifySendStateWaiters() }
+        }
+        defer { timeout.cancel() }
+
+        while true {
+            try Task.checkCancellation()
+            if sendReadyObserved {
+                return
+            }
+            let observedVersion = sendStateVersion
+            // Only a page that reports its composer state counts as ended here: older pages post
+            // `onEndChat` but not `onNewConversation`, so the flag would never clear for them.
+            if composerStateConversationEnded, composerState != nil {
+                throw ChatSendError(code: .notReady, message: "The conversation has ended.")
+            }
+            if composerState == nil, await probeBridgeGeneration() == .legacy {
+                // Legacy content never reports readiness, so later sends skip the probe too.
+                sendReadyObserved = true
+                return
+            }
+            // No chat is open, so a waiting send must not go to the chat the user opens next.
+            if showingConversationList {
+                throw ChatSendError(code: .notReady, message: "The conversation list is showing.")
+            }
+            if Date() >= deadline {
+                throw ChatSendError(code: .notReady, message: "The chat did not become ready to send in time.")
+            }
+            // A state change that arrived during the probe found no waiter to resume; re-check it.
+            if sendStateVersion != observedVersion {
+                continue
+            }
+            await waitForSendStateChange()
+        }
+    }
+
+    private func waitForSendStateChange() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    sendStateWaiters.append((id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.resumeSendStateWaiter(id: id) }
+        }
+    }
+
+    /// Wakes one waiter so its loop can observe the cancellation; send state is unchanged.
+    private func resumeSendStateWaiter(id: UUID) {
+        guard let index = sendStateWaiters.firstIndex(where: { $0.id == id }) else { return }
+        sendStateWaiters.remove(at: index).continuation.resume()
+    }
+
+    /// A new document, a new conversation, or the chat opened from the conversation list reports
+    /// its own composer state once it is bound, and the first send waits for it.
+    private func awaitNewComposerState() {
+        composerState = nil
+        composerStateConversationEnded = false
+        sendReadyObserved = false
+        notifySendStateWaiters()
+    }
+
+    private func notifySendStateWaiters() {
+        sendStateVersion &+= 1
+        let waiters = sendStateWaiters
+        sendStateWaiters = []
+        waiters.forEach { $0.continuation.resume() }
     }
 
     private func serializedAttachments(_ attachments: [UserAttachment]) -> [[String: Any]] {
