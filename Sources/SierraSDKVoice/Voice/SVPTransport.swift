@@ -82,8 +82,7 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         super.init()
     }
 
-    /// `experienceAccessToken` is the bootstrap token, used only when `config.oauthAccessToken` is absent.
-    func connect(experienceAccessToken: String? = nil) {
+    func connect() {
         var svpPath = "\(config.apiHost.voiceBaseURL)/chat/voice/svp/\(config.token)"
         if let target = config.target, !target.isEmpty {
             svpPath += "/release/\(target)"
@@ -104,7 +103,7 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: delegateQueue)
         self.urlSession = session
 
-        let request = makeWebSocketRequest(url: url, experienceAccessToken: experienceAccessToken)
+        let request = makeWebSocketRequest(url: url)
 
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task
@@ -116,11 +115,10 @@ final class SVPTransport: NSObject, URLSessionDelegate, URLSessionWebSocketDeleg
         receiveMessages()
     }
 
-    func makeWebSocketRequest(url: URL, experienceAccessToken: String? = nil) -> URLRequest {
+    func makeWebSocketRequest(url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue(getUserAgent(isWebView: false), forHTTPHeaderField: "User-Agent")
-        let bearerToken = config.oauthAccessToken.flatMap { $0.isEmpty ? nil : $0 } ?? experienceAccessToken
-        if let bearerToken, !bearerToken.isEmpty {
+        if let bearerToken = config.oauthAccessToken, !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             request.setValue("2", forHTTPHeaderField: "X-Sierra-Token-Version")
         } else if let apiToken = config.svpHeadlessAPIToken, !apiToken.isEmpty {

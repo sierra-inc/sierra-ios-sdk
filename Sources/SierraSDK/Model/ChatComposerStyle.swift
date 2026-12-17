@@ -72,6 +72,10 @@ public struct ChatComposerStyle {
     /// Width and height of the send and upload buttons, in points.
     public let actionButtonSize: CGFloat?
 
+    /// Corner radius of the upload and send buttons, in points. Zero is valid.
+    /// sendButtonCornerRadius overrides this for send. Full-button send SVGs take precedence.
+    public let actionButtonCornerRadius: CGFloat?
+
     /// Width and height of the send and upload button glyphs, in points.
     /// The rendered size is clamped to the effective action button size.
     /// Does not resize SVGs that replace the complete send button.
@@ -88,8 +92,8 @@ public struct ChatComposerStyle {
     /// divider centered in the gap. Omit to keep default spacing. Negative values clamp to zero.
     public let actionButtonSpacing: CGFloat?
 
-    /// Send button corner radius in points. Zero is valid. Omit to keep current
-    /// rounding. Applies to its animated background too. Full-button SVGs take precedence.
+    /// Send button corner radius in points, including its animated background. Zero is valid.
+    /// Omit to use actionButtonCornerRadius or the default rounding. Full-button SVGs take precedence.
     public let sendButtonCornerRadius: CGFloat?
 
     /// Show a disabled send-button background using inputText at 10% opacity and
@@ -108,7 +112,8 @@ public struct ChatComposerStyle {
                 shadow: ChatComposerShadow? = nil,
                 actionButtonSpacing: CGFloat? = nil,
                 sendButtonCornerRadius: CGFloat? = nil,
-                showDisabledSendButtonBackground: Bool? = nil) {
+                showDisabledSendButtonBackground: Bool? = nil,
+                actionButtonCornerRadius: CGFloat? = nil) {
         self.outerInsets = outerInsets
         self.contentInsets = contentInsets
         self.minimumHeight = minimumHeight
@@ -116,6 +121,7 @@ public struct ChatComposerStyle {
         self.cornerRadius = cornerRadius
         self.borderWidth = borderWidth
         self.actionButtonSize = actionButtonSize
+        self.actionButtonCornerRadius = actionButtonCornerRadius
         self.actionIconSize = actionIconSize
         self.showActionDivider = showActionDivider
         self.shadow = shadow
@@ -162,6 +168,9 @@ public struct ChatComposerStyle {
         }
         if let actionButtonSize = actionButtonSize, actionButtonSize.isFinite {
             json["actionButtonSize"] = actionButtonSize
+        }
+        if let actionButtonCornerRadius, actionButtonCornerRadius.isFinite, actionButtonCornerRadius >= 0 {
+            json["actionButtonCornerRadius"] = actionButtonCornerRadius
         }
         if let actionIconSize = actionIconSize, actionIconSize.isFinite {
             json["actionIconSize"] = actionIconSize

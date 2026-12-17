@@ -85,7 +85,7 @@ final class SierraSDKTests: XCTestCase {
         )
         let transport = SVPTransport(config: config)
 
-        let request = transport.makeWebSocketRequest(url: try XCTUnwrap(URL(string: "wss://example.com")), experienceAccessToken: "bootstrap-token")
+        let request = transport.makeWebSocketRequest(url: try XCTUnwrap(URL(string: "wss://example.com")))
 
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer oauth-token")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Sierra-Token-Version"), "2")
@@ -922,7 +922,7 @@ final class SierraSDKTests: XCTestCase {
     @MainActor
     func testFirstMessageHoldEndsSoonAfterGreetingWithoutCard() async throws {
         var scheduledTimeouts: [(TimeInterval, DispatchWorkItem)] = []
-        let (controller, session) = makeFirstMessageHoldController { scheduledTimeouts.append(($0, $1)) }
+        let (controller, session) = makeFirstMessageHoldController(scheduleTimeout: { scheduledTimeouts.append(($0, $1)) })
         controller.voiceSessionDidStartInitialAudioPlayback(session)
         await drainMainQueue()
 
@@ -995,15 +995,46 @@ final class SierraSDKTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(renderer.superview).accessibilityElementsHidden)
     }
 
+    @MainActor
+    func testFirstMessageHoldWithTextInputHidesComposerUntilFirstCardRenders() async throws {
+        let (controller, session) = makeFirstMessageHoldController { options in
+            options.enableTextInput = true
+            options.useCompactControls = true
+        }
+        let composer = try XCTUnwrap(controller.view.firstDescendant(of: VoiceTextComposerView.self))
+
+        controller.voiceSession(session, didChangeState: .listening)
+        controller.voiceSessionDidStartInitialAudioPlayback(session)
+        controller.voiceSession(
+            session,
+            didReceiveConversationEvent: AgentVoiceConversationEvent(messageId: "m1", eventType: "message", role: "agent", text: "Hi")
+        )
+        await drainMainQueue()
+        let renderer = try XCTUnwrap(controller.view.firstDescendant(of: VoiceRendererView.self))
+        controller.voiceRenderer(renderer, didRenderAttachment: false)
+
+        assertFirstMessageHeld(controller)
+        XCTAssertEqual(composer.alpha, 0)
+        XCTAssertFalse(composer.isUserInteractionEnabled)
+
+        controller.voiceRenderer(renderer, didRenderAttachment: true)
+
+        assertFirstMessageRevealed(controller)
+        XCTAssertEqual(composer.alpha, 1)
+        XCTAssertTrue(composer.isUserInteractionEnabled)
+    }
+
     private let firstMessageHoldCard: [String: Any] = ["type": "custom", "data": ["id": "card-1"]]
 
     /// Starts the hold the way `startVoiceSession` does, without connecting a session.
     @MainActor
     private func makeFirstMessageHoldController(
+        configure: (inout AgentVoiceControllerOptions) -> Void = { _ in },
         scheduleTimeout: ((TimeInterval, DispatchWorkItem) -> Void)? = nil
     ) -> (AgentVoiceController, VoiceSessionManager) {
         var options = AgentVoiceControllerOptions(name: "Voice")
         options.holdLoadingUntilFirstMessageRenders = true
+        configure(&options)
         let controller = AgentVoiceController(
             agent: Agent(config: AgentConfig(token: "test-token")),
             options: options,

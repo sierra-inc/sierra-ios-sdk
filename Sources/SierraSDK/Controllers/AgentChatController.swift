@@ -1008,9 +1008,8 @@ public class AgentChatController: UIViewController, WKNavigationDelegate, WKScri
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        // Chat does not apply the response yet, and it asks for no access token: only voice needs one,
-        // and every mint counts against the server's rate limits.
-        ExperienceBootstrapClient.shared.fetch(config: agent.config, userIdentityToken: options.userIdentityToken, capabilities: []) { _ in }
+        // Chat does not apply the response yet; this only keeps the shared bootstrap cache current.
+        ExperienceBootstrapClient.shared.fetch(config: agent.config, userIdentityToken: options.userIdentityToken) { _ in }
     }
 
     public override func viewWillAppear(_ animated: Bool) {

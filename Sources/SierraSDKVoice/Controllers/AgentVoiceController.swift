@@ -522,9 +522,10 @@ public struct AgentVoiceControllerOptions {
     /// error, a session error, the end of the call, 5 seconds after greeting audio starts, or 12
     /// seconds after the voice session starts, whichever comes first. When the wait ends, the
     /// screen shows what it would show with this option off. While waiting, the loading screen
-    /// uses `backgroundColor` if it is opaque, and `UIColor.systemBackground` otherwise. Has no
-    /// effect when `enableTextInput` is true, since the transcript would show the message first.
-    /// Defaults to `false`.
+    /// uses `backgroundColor` if it is opaque, and `UIColor.systemBackground` otherwise. With
+    /// `enableTextInput`, the transcript loads under the loading indicator and the text composer is
+    /// hidden until the wait ends; the mute and end-call controls stay usable. Text bubbles alone
+    /// do not end the wait. Defaults to `false`.
     public var holdLoadingUntilFirstMessageRenders: Bool = false
 
     /// When true, uses compact mute and end-call controls, keeping them beside the text composer.
@@ -877,10 +878,11 @@ public class AgentVoiceController: UIViewController, VoiceSessionDelegate, Voice
         )
         self.voiceSession = session
         self.secretRefreshOrchestrator = SecretRefreshOrchestrator(voiceSession: session, callbacks: voiceCallbacks)
+        // The hold starts first so a text-input transcript is created under the loading cover.
+        beginFirstMessageHoldIfNeeded()
         if options.enableTextInput {
             ensureVoiceRendererLoaded()
         }
-        beginFirstMessageHoldIfNeeded()
         session.connect()
         updateUI(for: .connecting)
     }
@@ -2124,7 +2126,9 @@ public class AgentVoiceController: UIViewController, VoiceSessionDelegate, Voice
             button.isEnabled = exitEnabled
             button.alpha = exitAlpha
         }
-        textComposerView?.setEnabled(sessionEnabled && options.enableTextInput)
+        if !isHoldingLoadingForFirstMessage {
+            textComposerView?.setEnabled(sessionEnabled && options.enableTextInput)
+        }
         navigationItem.rightBarButtonItem?.isEnabled = sessionEnabled
     }
 
@@ -2298,13 +2302,29 @@ public class AgentVoiceController: UIViewController, VoiceSessionDelegate, Voice
 
     /// Internal so tests can start the hold without connecting a voice session.
     func beginFirstMessageHoldIfNeeded() {
-        guard options.holdLoadingUntilFirstMessageRenders, !options.enableTextInput else { return }
+        guard options.holdLoadingUntilFirstMessageRenders else { return }
         // The cover must be opaque to hide the renderer drawing underneath it.
         let background = options.voiceStyle.backgroundColor
         placeholderContainer.backgroundColor =
             background.resolvedColor(with: traitCollection).cgColor.alpha >= 1 ? background : .systemBackground
         armFirstMessageHoldTimeout(until: ProcessInfo.processInfo.systemUptime + Self.firstMessageHoldTimeout)
+        updateTextComposerForFirstMessageHold()
         ensureVoiceRendererLoaded()
+    }
+
+    /// Keeps the composer out of the loading screen. Transparent rather than hidden so the stack
+    /// view keeps the end-call control beside it in place and usable.
+    private func updateTextComposerForFirstMessageHold() {
+        guard let composer = textComposerView else { return }
+        let held = isHoldingLoadingForFirstMessage
+        if held {
+            composer.endEditing(true)
+            composer.alpha = 0
+        } else {
+            composer.setEnabled(controlState.sessionEnabled && options.enableTextInput)
+        }
+        composer.isUserInteractionEnabled = !held
+        composer.accessibilityElementsHidden = held
     }
 
     private func armFirstMessageHoldTimeout(until deadline: TimeInterval) {
@@ -2325,6 +2345,7 @@ public class AgentVoiceController: UIViewController, VoiceSessionDelegate, Voice
         firstMessageHoldTimeoutWorkItem?.cancel()
         firstMessageHoldTimeoutWorkItem = nil
         placeholderContainer.backgroundColor = .clear
+        updateTextComposerForFirstMessageHold()
         rendererContainer?.accessibilityElementsHidden = false
         if hasAttachmentAwaitingReveal {
             revealRendererContentIfNeeded()

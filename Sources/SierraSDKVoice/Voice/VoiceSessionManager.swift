@@ -311,11 +311,8 @@ public class VoiceSessionManager: NSObject {
                 self.failSession(error: error)
                 return
             }
-            if self.hasAppOAuthAccessToken {
-                // The app's token stays the voice credential, so bootstrap runs only to keep the
-                // shared cache current, and the connection does not wait for it.
-                self.bootstrapClient.fetch(config: self.config, userIdentityToken: self.userIdentityToken, capabilities: []) { _ in }
-            }
+            // Bootstrap runs only to keep the shared cache current, so the connection does not wait for it.
+            self.bootstrapClient.fetch(config: self.config, userIdentityToken: self.userIdentityToken) { _ in }
             self.openTransport(isFirstConnection: true)
         }
     }
@@ -752,36 +749,8 @@ public class VoiceSessionManager: NSObject {
         }
         previous?.delegate = nil
         previous?.disconnect(sendCloseMessage: false)
-        if hasAppOAuthAccessToken {
-            scheduleAttemptTimeout(isFirstConnection: isFirstConnection)
-            transport.connect()
-            return
-        }
-        scheduleAttemptTimeout(isFirstConnection: isFirstConnection, includesBootstrap: true)
-        // The server checks the token only when the WebSocket opens, so every connection, including
-        // a reconnect, asks for a token that outlives the connect.
-        bootstrapClient.fetch(config: config, userIdentityToken: userIdentityToken, capabilities: [.accessToken]) { [weak self] result in
-            guard let self else { return }
-            self.sessionQueue.async {
-                // A timeout, reconnect, or disconnect while bootstrap ran replaced this transport.
-                guard self.isSessionRunning, self.isCurrentTransport(transport) else { return }
-                transport.connect(experienceAccessToken: result.accessToken)
-            }
-        }
-    }
-
-    /// An app-supplied OAuth token wins over the bootstrap token.
-    private var hasAppOAuthAccessToken: Bool {
-        config.oauthAccessToken?.isEmpty == false
-    }
-
-    /// Runs on `sessionQueue`. When the server rejects the handshake and the app passed no OAuth
-    /// token, the cached token state is cleared: a bootstrap token it rejected (for example, after the
-    /// agent leaves the allowlist) is not reused, and a cached "no token" result, which an
-    /// allowlisted bot gets when a mint fails, is fetched again. A network failure keeps the token.
-    private func invalidateRejectedBootstrapToken(handshakeStatusCode: Int?) {
-        guard !hasAppOAuthAccessToken, handshakeStatusCode == 401 || handshakeStatusCode == 403 else { return }
-        bootstrapClient.invalidateAccessToken(config: config)
+        scheduleAttemptTimeout(isFirstConnection: isFirstConnection)
+        transport.connect()
     }
 
     /// Runs on `sessionQueue`. Detaches the current transport, so late callbacks from it are ignored.
@@ -798,7 +767,6 @@ public class VoiceSessionManager: NSObject {
 
     /// Runs on `sessionQueue`.
     private func handleConnectionLoss(error: Error, httpStatusCode: Int?) {
-        invalidateRejectedBootstrapToken(handshakeStatusCode: httpStatusCode)
         detachTransport()
         cancelAttemptTimeout()
         guard isSessionRunning else { return }
@@ -862,12 +830,10 @@ public class VoiceSessionManager: NSObject {
 
     /// Runs on `sessionQueue`. A timed-out attempt, including the first connection, goes through
     /// `handleConnectionLoss`, which detaches its transport, so a late `opened` or close from it is
-    /// ignored. When the attempt waits on bootstrap, the timeout adds bootstrap's deadline, so
-    /// bootstrap does not use up the socket's time but a stuck bootstrap still ends the attempt.
-    private func scheduleAttemptTimeout(isFirstConnection: Bool = false, includesBootstrap: Bool = false) {
+    /// ignored.
+    private func scheduleAttemptTimeout(isFirstConnection: Bool = false) {
         cancelAttemptTimeout()
-        let socketTimeout = isFirstConnection ? Self.firstConnectionTimeout : Self.reconnectAttemptTimeout
-        let timeout = socketTimeout + (includesBootstrap ? ExperienceBootstrapClient.requestDeadline : 0)
+        let timeout = isFirstConnection ? Self.firstConnectionTimeout : Self.reconnectAttemptTimeout
         let workItem = DispatchWorkItem { [weak self] in
             guard let self, self.isSessionRunning else { return }
             self.pendingAttemptTimeout = nil
